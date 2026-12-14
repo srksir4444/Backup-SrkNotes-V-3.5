@@ -3,6 +3,8 @@ import * as THREE from 'three';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
+const SPIN_RAD_PER_SEC = (Math.PI * 2) / 6; // 360 degrees in 6 seconds
+
 export function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
   const chunkSize = 0x8000;
@@ -221,7 +223,7 @@ function positionCamera(camera, orbit) {
   camera.lookAt(0, 0, 0);
 }
 
-// Reuse a single offscreen WebGLRenderer so Android WebViews never hit the WebGL context limit
+// Reuse a single offscreen WebGLRenderer so laptops & Android WebViews never hit WebGL context limits
 let _snapshotRenderer = null;
 function getSnapshotRenderer(width, height) {
   if (!_snapshotRenderer) {
@@ -309,6 +311,267 @@ export async function renderModelToSnapshot(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Shared Offscreen Background 3D Player Cache (renders cleanly into 2D canvas)
+// ---------------------------------------------------------------------------
+const _bgPlayers = new Map();
+
+function getModelSourceKey(item) {
+  const raw = item.format === 'glb' ? item.glbBase64 || '' : item.objText || '';
+  return `${item.format || 'obj'}:${raw.length}:${raw.slice(0, 24)}`;
+}
+
+export function disposeBackgroundModel(id) {
+  const entry = _bgPlayers.get(id);
+  if (!entry) return;
+  entry.disposed = true;
+  if (entry.built) {
+    disposeSceneResources(
+      entry.built.root,
+      entry.built.material,
+      entry.built.mixer
+    );
+    entry.built = null;
+  }
+  _bgPlayers.delete(id);
+}
+
+export function pruneBackgroundModels(keepIdsSet) {
+  for (const id of Array.from(_bgPlayers.keys())) {
+    if (!keepIdsSet || !keepIdsSet.has(id)) {
+      disposeBackgroundModel(id);
+    }
+  }
+}
+
+export function syncBackgroundModelState(id, orbitState, animState) {
+  const entry = _bgPlayers.get(id);
+  if (!entry) return;
+  if (orbitState) {
+    entry.orbit = {
+      theta: orbitState.theta ?? entry.orbit.theta,
+      phi: orbitState.phi ?? entry.orbit.phi,
+      distance: orbitState.distance ?? entry.orbit.distance,
+      wireframe: Boolean(orbitState.wireframe),
+    };
+  }
+  if (animState && typeof animState.time === 'number') {
+    entry.animTime = animState.time;
+    if (entry.built?.mixer && entry.built.duration > 0) {
+      setMixerToTime(entry.built.mixer, entry.animTime, entry.built.duration);
+    }
+  }
+  entry.lastAdvanceNow = 0;
+}
+
+export function getBackgroundModelLiveState(item) {
+  if (!item) return null;
+  const entry = _bgPlayers.get(item.id);
+  if (!entry) {
+    return {
+      orbitState: item.orbitState ? { ...item.orbitState } : undefined,
+      animState: item.animState ? { ...item.animState } : undefined,
+    };
+  }
+  return {
+    orbitState: {
+      ...(item.orbitState || {}),
+      theta: entry.orbit.theta,
+      phi: entry.orbit.phi,
+      distance: entry.orbit.distance,
+      wireframe: entry.orbit.wireframe,
+    },
+    animState: item.animState
+      ? { ...item.animState, time: entry.animTime }
+      : undefined,
+  };
+}
+
+export function captureBackgroundModelState(item, colorHex) {
+  if (!item) return null;
+  const entry = _bgPlayers.get(item.id);
+  if (!entry || entry.status !== 'ready' || !entry.built) return null;
+
+  const built = entry.built;
+  const hex = colorHex || '#ffc034';
+  if (entry.lastColorHex !== hex) {
+    built.material.color.set(hex);
+    entry.lastColorHex = hex;
+  }
+  const wf = Boolean(item.orbitState?.wireframe ?? entry.orbit.wireframe);
+  if (entry.lastWireframe !== wf) {
+    built.material.wireframe = wf;
+    entry.lastWireframe = wf;
+  }
+  if (built.mixer && built.duration > 0) {
+    setMixerToTime(built.mixer, entry.animTime, built.duration);
+  }
+
+  const renderer = getSnapshotRenderer(512, 512);
+  entry.camera.aspect = 1;
+  entry.camera.updateProjectionMatrix();
+  positionCamera(entry.camera, entry.orbit);
+  renderer.clear();
+  renderer.render(built.scene, entry.camera);
+  const src = renderer.domElement.toDataURL('image/png');
+
+  return {
+    src,
+    orbitState: {
+      ...(item.orbitState || {}),
+      theta: entry.orbit.theta,
+      phi: entry.orbit.phi,
+      distance: entry.orbit.distance,
+      wireframe: wf,
+    },
+    animState: item.animState
+      ? { ...item.animState, time: entry.animTime }
+      : undefined,
+  };
+}
+
+export function renderBackgroundModelFrame(
+  item,
+  colorHex,
+  now,
+  pixelSize = 384,
+  onReady = null
+) {
+  if (!item || item.type !== 'model3d') return null;
+
+  const isSpinning = Boolean(item.orbitState?.spinning);
+  const isAnimPlaying = Boolean(
+    item.animState?.hasAnimations && item.animState?.playing
+  );
+  if (!isSpinning && !isAnimPlaying) return null;
+
+  const srcKey = getModelSourceKey(item);
+  let entry = _bgPlayers.get(item.id);
+
+  if (entry && entry.sourceKey !== srcKey) {
+    disposeBackgroundModel(item.id);
+    entry = null;
+  }
+
+  if (!entry) {
+    entry = {
+      id: item.id,
+      sourceKey: srcKey,
+      status: 'loading',
+      disposed: false,
+      built: null,
+      camera: new THREE.PerspectiveCamera(40, 1, 0.1, 100),
+      orbit: {
+        theta: item.orbitState?.theta ?? 0.65,
+        phi: item.orbitState?.phi ?? 1.15,
+        distance: item.orbitState?.distance ?? 3.4,
+        wireframe: Boolean(item.orbitState?.wireframe),
+      },
+      animTime: item.animState?.time || 0,
+      lastColorHex: colorHex || '#ffc034',
+      lastWireframe: Boolean(item.orbitState?.wireframe),
+      lastAdvanceNow: now,
+    };
+    _bgPlayers.set(item.id, entry);
+
+    if (item.format === 'glb' && item.glbBase64) {
+      try {
+        const buffer = base64ToArrayBuffer(item.glbBase64);
+        createSceneWithGlb(
+          buffer,
+          entry.lastColorHex,
+          entry.lastWireframe,
+          entry.animTime
+        )
+          .then((built) => {
+            if (entry.disposed) {
+              disposeSceneResources(built.root, built.material, built.mixer);
+              return;
+            }
+            entry.built = built;
+            entry.status = 'ready';
+            entry.lastAdvanceNow = performance.now();
+            onReady?.();
+          })
+          .catch(() => {
+            if (!entry.disposed) entry.status = 'error';
+          });
+      } catch {
+        entry.status = 'error';
+      }
+      return null;
+    } else {
+      try {
+        entry.built = createSceneWithObj(
+          item.objText || '',
+          entry.lastColorHex,
+          entry.lastWireframe
+        );
+        entry.status = 'ready';
+      } catch {
+        entry.status = 'error';
+        return null;
+      }
+    }
+  }
+
+  if (entry.status !== 'ready' || !entry.built) return null;
+
+  const built = entry.built;
+
+  // Smooth dt with automatic freeze when returning from out-of-view / page switch / hidden tab
+  let dt = 0;
+  if (entry.lastAdvanceNow > 0) {
+    const gap = now - entry.lastAdvanceNow;
+    if (gap > 0 && gap <= 250) {
+      dt = Math.min(0.06, gap / 1000);
+    }
+  }
+  entry.lastAdvanceNow = now;
+
+  // Sync non-animated orbit fields (phi, distance, wireframe) from item
+  entry.orbit.phi = item.orbitState?.phi ?? entry.orbit.phi;
+  entry.orbit.distance = item.orbitState?.distance ?? entry.orbit.distance;
+  entry.orbit.wireframe = Boolean(item.orbitState?.wireframe);
+
+  if (isSpinning && dt > 0) {
+    entry.orbit.theta += SPIN_RAD_PER_SEC * dt;
+  }
+
+  if (isAnimPlaying && built.mixer && built.duration > 0 && dt > 0) {
+    entry.animTime = (entry.animTime + dt) % built.duration;
+    setMixerToTime(built.mixer, entry.animTime, built.duration);
+  }
+
+  const hex = colorHex || '#ffc034';
+  if (entry.lastColorHex !== hex) {
+    built.material.color.set(hex);
+    entry.lastColorHex = hex;
+  }
+  if (entry.lastWireframe !== entry.orbit.wireframe) {
+    built.material.wireframe = entry.orbit.wireframe;
+    entry.lastWireframe = entry.orbit.wireframe;
+  }
+
+  const clampedRes = Math.max(128, Math.min(512, Math.round(pixelSize)));
+  const aspect = Math.max(0.25, Math.min(4, (item.w || 1) / (item.h || 1)));
+  const rw = aspect >= 1 ? clampedRes : Math.max(96, Math.round(clampedRes * aspect));
+  const rh = aspect >= 1 ? Math.max(96, Math.round(clampedRes / aspect)) : clampedRes;
+
+  const renderer = getSnapshotRenderer(rw, rh);
+  if (Math.abs(entry.camera.aspect - rw / rh) > 0.001) {
+    entry.camera.aspect = rw / rh;
+    entry.camera.updateProjectionMatrix();
+  }
+  positionCamera(entry.camera, entry.orbit);
+  renderer.clear();
+  renderer.render(built.scene, entry.camera);
+  return renderer.domElement;
+}
+
+// ---------------------------------------------------------------------------
+// Interactive 3D Orbit / Scrubbing Viewer Overlay
+// ---------------------------------------------------------------------------
 export default function Model3DViewer({
   item,
   screenRect,
@@ -316,6 +579,7 @@ export default function Model3DViewer({
   isDark,
   autoSpin = false,
   initialAutoPlayAnim = false,
+  commitRef = null,
   onToggleSpin,
   onCommit,
 }) {
@@ -438,7 +702,6 @@ export default function Model3DViewer({
 
       let lastTime = performance.now();
       let lastUiSync = lastTime;
-      const SPIN_RAD_PER_SEC = (Math.PI * 2) / 6; // 360 degrees in 6 seconds
 
       const loop = (now) => {
         rafId = requestAnimationFrame(loop);
@@ -559,18 +822,38 @@ export default function Model3DViewer({
       eng.renderNow();
       snap = eng.renderer.domElement.toDataURL('image/png');
     }
+    const nextOrbitState = {
+      ...orbitRef.current,
+      spinning: Boolean(autoSpinRef.current),
+    };
     const nextAnimState = hasAnimRef.current
       ? {
           hasAnimations: true,
           duration: animDurationRef.current,
           time: animTimeRef.current,
+          playing: Boolean(animPlayingRef.current),
         }
       : item.animState;
-    onCommit(item.id, snap, { ...orbitRef.current }, nextAnimState);
+
+    if (nextOrbitState.spinning || nextAnimState?.playing) {
+      syncBackgroundModelState(item.id, nextOrbitState, nextAnimState);
+    } else {
+      disposeBackgroundModel(item.id);
+    }
+
+    onCommit(item.id, snap, nextOrbitState, nextAnimState);
   };
   finishCommitRef.current = finishAndCommit;
 
-  // Escape always calls the latest commit handler (preserves live color/wireframe/orbit/frame)
+  // Expose commit trigger so switching tools / opening pie menu seamlessly hands off to background playback
+  useEffect(() => {
+    if (commitRef) commitRef.current = () => finishCommitRef.current?.();
+    return () => {
+      if (commitRef) commitRef.current = null;
+    };
+  }, [commitRef]);
+
+  // Escape commits latest orbit/frame AND preserves whatever spin/anim was left ON
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === 'Escape') {
@@ -679,7 +962,7 @@ export default function Model3DViewer({
 
   return (
     <>
-      {/* Transparent click-outside catcher (sits below the dock z-30 so dock colors still work!) */}
+      {/* Transparent click-outside catcher (sits below the dock z-30 so dock tools & colors still work!) */}
       <div
         className="fixed inset-0 z-20"
         onPointerDown={(e) => {
