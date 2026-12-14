@@ -1,8 +1,14 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import Model3DViewer, {
   arrayBufferToBase64,
+  captureBackgroundModelState,
+  disposeBackgroundModel,
+  getBackgroundModelLiveState,
+  pruneBackgroundModels,
+  renderBackgroundModelFrame,
   renderModelToSnapshot,
   renderObjToSnapshot,
+  syncBackgroundModelState,
 } from './Model3DViewer';
 import ColorWheelPopover from './ColorWheelPopover';
 
@@ -16,6 +22,10 @@ const DEFAULT_ZOOM = 0.65;
 const SHAPE_TOOL_IDS = ['arrow', 'rect', 'circle', 'coord-grid'];
 const DEFAULT_CUSTOM_COLOR = '#e03131';
 const isHexColor = (v) => typeof v === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(v);
+const isModelLivePlaying = (it) =>
+  it?.type === 'model3d' &&
+  (Boolean(it.orbitState?.spinning) ||
+    Boolean(it.animState?.hasAnimations && it.animState?.playing));
 
 const getTauriApi = () => (typeof window !== 'undefined' && window.__TAURI__ ? window.__TAURI__ : null);
 const getFileNameFromPath = (p) => (!p ? 'Untitled' : String(p).split(/[\\/]/).pop() || 'Untitled');
@@ -340,12 +350,30 @@ function drawCoordinateGrid(ctx, it, tid) {
   ctx.moveTo(right - arr * 0.85, oy - arr * 0.55); ctx.lineTo(right, oy); ctx.lineTo(right - arr * 0.85, oy + arr * 0.55);
   ctx.stroke(); ctx.restore();
 }
-function drawStroke(ctx, it, tid, imgCache) {
+function drawStroke(ctx, it, tid, imgCache, liveCtx = null) {
   if (it.type === 'coord-grid') { drawCoordinateGrid(ctx, it, tid); return; }
   if (it.type === 'image' || it.type === 'model3d') {
-    const img = imgCache?.get(it.id); ctx.save(); ctx.translate(it.x + it.w * 0.5, it.y + it.h * 0.5); if (it.rotation) ctx.rotate(it.rotation);
-    if (img && img.complete && img.naturalWidth > 0) ctx.drawImage(img, -it.w * 0.5, -it.h * 0.5, it.w, it.h);
-    else { ctx.fillStyle = isDarkTheme(tid) ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'; ctx.fillRect(-it.w * 0.5, -it.h * 0.5, it.w, it.h); }
+    ctx.save(); ctx.translate(it.x + it.w * 0.5, it.y + it.h * 0.5); if (it.rotation) ctx.rotate(it.rotation);
+    let drewLive = false;
+    if (liveCtx && it.type === 'model3d' && isModelLivePlaying(it)) {
+      const pxSize = Math.max(it.w, it.h) * (liveCtx.zoom || 1) * Math.min(window.devicePixelRatio || 1, 1.5);
+      const liveCanvas = renderBackgroundModelFrame(
+        it,
+        getAdaptiveColor(it.colorId, tid),
+        liveCtx.now,
+        pxSize,
+        liveCtx.onReady
+      );
+      if (liveCanvas) {
+        ctx.drawImage(liveCanvas, -it.w * 0.5, -it.h * 0.5, it.w, it.h);
+        drewLive = true;
+      }
+    }
+    if (!drewLive) {
+      const img = imgCache?.get(it.id);
+      if (img && img.complete && img.naturalWidth > 0) ctx.drawImage(img, -it.w * 0.5, -it.h * 0.5, it.w, it.h);
+      else { ctx.fillStyle = isDarkTheme(tid) ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'; ctx.fillRect(-it.w * 0.5, -it.h * 0.5, it.w, it.h); }
+    }
     ctx.restore(); return;
   }
   if (it.type === 'text') {
@@ -624,6 +652,7 @@ function WhiteboardCanvas() {
   const [modelAutoSpin, setModelAutoSpin] = useState(false);
   const [modelAutoPlayAnim, setModelAutoPlayAnim] = useState(false);
   const editingModelRef = useRef(null);
+  const modelViewerCommitRef = useRef(null);
   const lastModelClickRef = useRef({ id: null, time: 0 });
 
   const [customColorHex, setCustomColorHex] = useState(DEFAULT_CUSTOM_COLOR);
@@ -715,6 +744,61 @@ function WhiteboardCanvas() {
   const ensureImageLoaded = useCallback((it) => { if ((it.type !== 'image' && it.type !== 'model3d') || !it.src) return; const cached = imageCacheRef.current.get(it.id); if (cached && cached.src === it.src) return; const img = new Image(); img.onload = () => { needsRenderRef.current = true; }; img.src = it.src; imageCacheRef.current.set(it.id, img); }, []);
   const saveToStorage = useCallback(() => { try { localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ theme: stateRef.current.theme, gridMode: stateRef.current.gridMode, dockPosition: stateRef.current.dockPosition, customColorHex: stateRef.current.customColorHex })); } catch {} }, []);
 
+  // Capture live frames/angles of active background 3D models & free GPU memory for inactive pages/deleted models
+  const captureLiveModelsOnCurrentPage = useCallback(() => {
+    let changed = false;
+    const curTheme = stateRef.current.theme;
+    const next = strokesRef.current.map((s) => {
+      if (!isModelLivePlaying(s)) return s;
+      const cap = captureBackgroundModelState(s, getAdaptiveColor(s.colorId, curTheme));
+      if (!cap) return s;
+      changed = true;
+      const updated = { ...s, src: cap.src, orbitState: cap.orbitState, animState: cap.animState ?? s.animState };
+      ensureImageLoaded(updated);
+      return updated;
+    });
+    if (changed) strokesRef.current = next;
+  }, [ensureImageLoaded]);
+
+  const pruneBgModelsToCurrentPage = useCallback(() => {
+    const keep = new Set();
+    for (const s of strokesRef.current) {
+      if (isModelLivePlaying(s)) keep.add(s.id);
+    }
+    pruneBackgroundModels(keep);
+  }, []);
+
+  const openModelEditor = useCallback((m, { spinOverride = null, playOverride = null } = {}) => {
+    if (!m) return;
+    const live = getBackgroundModelLiveState(m);
+    const merged = {
+      ...m,
+      orbitState: live?.orbitState || m.orbitState,
+      animState: live?.animState || m.animState,
+    };
+    selectedIdsRef.current.clear();
+    pivotRef.current = null;
+    setSelectedModelId(null);
+    setModelAutoSpin(spinOverride !== null ? spinOverride : Boolean(merged.orbitState?.spinning));
+    setModelAutoPlayAnim(
+      playOverride !== null
+        ? playOverride
+        : Boolean(merged.animState?.hasAnimations && merged.animState?.playing)
+    );
+    setEditingModel(merged);
+  }, []);
+
+  const selectToolCleanly = useCallback((nextTool) => {
+    if (editingModelRef.current) {
+      modelViewerCommitRef.current?.();
+      selectedIdsRef.current.clear();
+      setSelectedModelId(null);
+      pivotRef.current = null;
+    }
+    setTool(nextTool);
+    needsRenderRef.current = true;
+  }, []);
+
   // Re-snapshot adaptive 'ink' 3D models (OBJ & GLB) when theme changes between Dark and Light
   useEffect(() => {
     const inkModels = strokesRef.current.filter((s) => s.type === 'model3d' && s.colorId === 'ink');
@@ -742,7 +826,8 @@ function WhiteboardCanvas() {
         for (const m of inkGlbs) {
           if (cancelled) return;
           try {
-            const { dataUrl } = await renderModelToSnapshot(m, hex, m.orbitState, m.animState?.time || 0, 512, 512);
+            const live = getBackgroundModelLiveState(m);
+            const { dataUrl } = await renderModelToSnapshot(m, hex, live?.orbitState || m.orbitState, live?.animState?.time ?? m.animState?.time ?? 0, 512, 512);
             if (cancelled) return;
             strokesRef.current = strokesRef.current.map((s) => {
               if (s.id !== m.id) return s;
@@ -767,14 +852,17 @@ function WhiteboardCanvas() {
 
   const switchToPage = useCallback((targetIdx) => {
     const pages = pagesRef.current; if (targetIdx < 0 || targetIdx >= pages.length) return;
+    if (editingModelRef.current) modelViewerCommitRef.current?.();
+    captureLiveModelsOnCurrentPage();
     syncActivePageFromRefs(); activePageIdxRef.current = targetIdx;
     const p = pages[targetIdx];
     strokesRef.current = p.strokes || []; strokesRef.current.forEach(ensureImageLoaded);
+    pruneBgModelsToCurrentPage();
     cameraRef.current = p.camera ? { ...p.camera } : { x: 0, y: 0, zoom: DEFAULT_ZOOM };
     historyRef.current = p.history || { past: [], future: [] };
     selectedIdsRef.current.clear(); pivotRef.current = null; activeStrokeRef.current = null; lassoRef.current = null;
     setEditingText(null); setEditingModel(null); setModelAutoSpin(false); setModelAutoPlayAnim(false); syncPagesUI(); syncFlags(); needsRenderRef.current = true;
-  }, [ensureImageLoaded, syncActivePageFromRefs, syncFlags, syncPagesUI]);
+  }, [captureLiveModelsOnCurrentPage, ensureImageLoaded, pruneBgModelsToCurrentPage, syncActivePageFromRefs, syncFlags, syncPagesUI]);
 
   const handleAddBlankPage = useCallback(() => {
     syncActivePageFromRefs();
@@ -788,6 +876,7 @@ function WhiteboardCanvas() {
   const handleNextPage = useCallback(() => { if (activePageIdxRef.current < pagesRef.current.length - 1) switchToPage(activePageIdxRef.current + 1); }, [switchToPage]);
 
   const handleDuplicatePage = useCallback((pageIdx) => {
+    captureLiveModelsOnCurrentPage();
     syncActivePageFromRefs(); const src = pagesRef.current[pageIdx]; if (!src) return;
     const gMap = new Map();
     const cloned = (src.strokes || []).map((s) => {
@@ -797,7 +886,7 @@ function WhiteboardCanvas() {
     const dup = { id: makeId(), title: `${src.title || `Page ${pageIdx + 1}`} Copy`, strokes: cloned, camera: src.camera ? { ...src.camera } : { x: 0, y: 0, zoom: DEFAULT_ZOOM }, sectionId: src.sectionId || null, history: { past: [], future: [] } };
     const ins = pageIdx + 1; pagesRef.current = [...pagesRef.current.slice(0, ins), dup, ...pagesRef.current.slice(ins)];
     isDirtyRef.current = true; switchToPage(ins); showToast('Page Duplicated');
-  }, [ensureImageLoaded, showToast, switchToPage, syncActivePageFromRefs]);
+  }, [captureLiveModelsOnCurrentPage, ensureImageLoaded, showToast, switchToPage, syncActivePageFromRefs]);
 
   const handleDeletePage = useCallback((pageIdx) => {
     syncActivePageFromRefs();
@@ -917,6 +1006,7 @@ function WhiteboardCanvas() {
   }, [syncFlags]);
 
   const loadParsedBoard = useCallback((parsed, displayName, { autoFit = false } = {}) => {
+    pruneBackgroundModels(new Set());
     if (parsed.theme && CANVAS_THEMES[parsed.theme]) setTheme(parsed.theme);
     if (parsed.gridMode) setGridMode(parsed.gridMode);
     if (DOCK_POSITIONS.includes(parsed.dockPosition)) setDockPosition(parsed.dockPosition);
@@ -965,10 +1055,11 @@ function WhiteboardCanvas() {
       try { if (tauri.cli?.getMatches) { const m = await tauri.cli.getMatches(), p = m?.args?.file?.value || m?.args?.path?.value; if (p && typeof p === 'string') await openDirect(p); } } catch {}
       try { if (tauri.event?.listen) unlisten = await tauri.event.listen('open-file', (ev) => { const p = typeof ev.payload === 'string' ? ev.payload : ev.payload?.path; if (p) openDirect(p); }); } catch {}
     })();
-    return () => { if (typeof unlisten === 'function') unlisten(); if (glbRecolorTimerRef.current) clearTimeout(glbRecolorTimerRef.current); };
+    return () => { if (typeof unlisten === 'function') unlisten(); if (glbRecolorTimerRef.current) clearTimeout(glbRecolorTimerRef.current); pruneBackgroundModels(new Set()); };
   }, [loadParsedBoard, refreshRecentFiles, registerRecentFile, syncFlags]);
 
   const resetCanvasState = useCallback(() => {
+    pruneBackgroundModels(new Set());
     currentBoardIdRef.current = makeId(); currentBoardNameRef.current = 'Untitled'; fileHandleRef.current = null; tauriFilePathRef.current = null;
     const first = createBlankPage('Page 1', null);
     pagesRef.current = [first]; activePageIdxRef.current = 0; setSections([]); sectionsRef.current = [];
@@ -1006,6 +1097,12 @@ function WhiteboardCanvas() {
   const screenToWorld = useCallback((sx, sy) => ({ x: (sx - cameraRef.current.x) / cameraRef.current.zoom, y: (sy - cameraRef.current.y) / cameraRef.current.zoom }), []);
 
   const activateShapeTool = useCallback((shapeTool, { oneShot = false, toastLabel = null } = {}) => {
+    if (editingModelRef.current) {
+      modelViewerCommitRef.current?.();
+      selectedIdsRef.current.clear();
+      setSelectedModelId(null);
+      pivotRef.current = null;
+    }
     if (oneShot && !['rect', 'circle', 'coord-grid'].includes(stateRef.current.tool)) prevToolBeforeOneShotRef.current = stateRef.current.tool;
     const c = getContrastingShapeColor(stateRef.current.toolColors.draw, stateRef.current.toolColors.shape);
     setToolColors((prev) => (prev.shape === c ? prev : { ...prev, shape: c })); setTool(shapeTool); if (toastLabel) showToast(toastLabel);
@@ -1019,16 +1116,25 @@ function WhiteboardCanvas() {
     if (pieCloseTimerRef.current) clearTimeout(pieCloseTimerRef.current);
     pieCloseTimerRef.current = setTimeout(() => { pieCloseTimerRef.current = null; setPieMenu(null); }, 540);
   }, []);
-  const openPieMenuAt = useCallback((x, y, triggeredBy) => { clearPieTimers(); setPieMenu({ x, y, activeIndex: -1, triggeredBy, closing: false, key: Date.now() }); }, [clearPieTimers]);
+  const openPieMenuAt = useCallback((x, y, triggeredBy) => {
+    if (editingModelRef.current) {
+      modelViewerCommitRef.current?.();
+      selectedIdsRef.current.clear();
+      setSelectedModelId(null);
+      pivotRef.current = null;
+    }
+    clearPieTimers();
+    setPieMenu({ x, y, activeIndex: -1, triggeredBy, closing: false, key: Date.now() });
+  }, [clearPieTimers]);
   const selectToolFromPie = useCallback((id) => {
     laserHoverTrailRef.current = []; if (activeLaserRef.current) { laserStrokesRef.current.push(activeLaserRef.current); activeLaserRef.current = null; laserLastActivityRef.current = performance.now(); }
     if (id === 'arrow') activateShapeTool('arrow', { oneShot: false, toastLabel: 'Arrow Tool' });
     else if (id === 'rect') activateShapeTool('rect', { oneShot: true, toastLabel: 'Rectangle (1x)' });
     else if (id === 'circle') activateShapeTool('circle', { oneShot: true, toastLabel: 'Ellipse (1x)' });
     else if (id === 'coord-grid') activateShapeTool('coord-grid', { oneShot: true, toastLabel: 'Coordinate Grid' });
-    else setTool(id);
+    else selectToolCleanly(id);
     needsRenderRef.current = true; closePieMenuClockwise();
-  }, [activateShapeTool, closePieMenuClockwise]);
+  }, [activateShapeTool, closePieMenuClockwise, selectToolCleanly]);
   useEffect(() => () => clearPieTimers(), [clearPieTimers]);
 
   const clearHamburgerTimers = useCallback(() => { if (hamburgerOpenTimerRef.current) { clearTimeout(hamburgerOpenTimerRef.current); hamburgerOpenTimerRef.current = null; } if (hamburgerCloseTimerRef.current) { clearTimeout(hamburgerCloseTimerRef.current); hamburgerCloseTimerRef.current = null; } }, []);
@@ -1050,6 +1156,32 @@ function WhiteboardCanvas() {
   useEffect(() => { if (focusMode) { clearHamburgerTimers(); setHamburgerOpen(false); setPageOverviewOpen(false); setColorWheelOpen(false); } }, [focusMode, clearHamburgerTimers]);
   useEffect(() => () => clearHamburgerTimers(), [clearHamburgerTimers]);
 
+  const stopModelBackgroundField = useCallback((modelId, field) => {
+    const curTheme = stateRef.current.theme;
+    const updated = strokesRef.current.map((s) => {
+      if (s.id !== modelId || s.type !== 'model3d') return s;
+      const cap = captureBackgroundModelState(s, getAdaptiveColor(s.colorId, curTheme));
+      const nextOrbit = { ...(cap?.orbitState || s.orbitState || {}) };
+      const nextAnim = s.animState ? { ...(cap?.animState || s.animState) } : undefined;
+      if (field === 'spin') nextOrbit.spinning = false;
+      if (field === 'anim' && nextAnim) nextAnim.playing = false;
+      const stillLive = Boolean(nextOrbit.spinning) || Boolean(nextAnim?.hasAnimations && nextAnim?.playing);
+      if (stillLive) syncBackgroundModelState(s.id, nextOrbit, nextAnim);
+      else disposeBackgroundModel(s.id);
+      const next = {
+        ...s,
+        src: cap?.src || s.src,
+        orbitState: nextOrbit,
+        animState: nextAnim,
+      };
+      ensureImageLoaded(next);
+      return next;
+    });
+    commitStrokes(updated);
+    bumpModelOverlay();
+    needsRenderRef.current = true;
+  }, [bumpModelOverlay, commitStrokes, ensureImageLoaded]);
+
   const refreshGlbSnapshotsForIds = useCallback((idsToRefresh, colorIdToUse) => {
     if (!idsToRefresh.length) return;
     const hex = getAdaptiveColor(colorIdToUse, stateRef.current.theme);
@@ -1058,11 +1190,12 @@ function WhiteboardCanvas() {
         const target = strokesRef.current.find((s) => s.id === id && s.type === 'model3d' && s.format === 'glb');
         if (!target) continue;
         try {
+          const live = getBackgroundModelLiveState(target);
           const { dataUrl } = await renderModelToSnapshot(
             target,
             hex,
-            target.orbitState,
-            target.animState?.time || 0,
+            live?.orbitState || target.orbitState,
+            live?.animState?.time ?? target.animState?.time ?? 0,
             512,
             512
           );
@@ -1088,7 +1221,10 @@ function WhiteboardCanvas() {
         if (patch.colorId === undefined) return s;
         changed = true;
         if (s.format === 'glb') {
-          glbIdsToRefresh.push(s.id);
+          if (!isModelLivePlaying(s)) glbIdsToRefresh.push(s.id);
+          return { ...s, colorId: patch.colorId };
+        }
+        if (isModelLivePlaying(s)) {
           return { ...s, colorId: patch.colorId };
         }
         const hex = getAdaptiveColor(patch.colorId, stateRef.current.theme);
@@ -1189,13 +1325,13 @@ function WhiteboardCanvas() {
         historyRef.current.future = [];
         syncFlags();
       }
-      const modelIdsToRefresh = [];
+      const staticModelIdsToRefresh = [];
       let changed = false;
       strokesRef.current = strokesRef.current.map((s) => {
         if (!selectedIdsRef.current.has(s.id) || s.type === 'image') return s;
         changed = true;
         if (s.type === 'model3d') {
-          modelIdsToRefresh.push(s.id);
+          if (!isModelLivePlaying(s)) staticModelIdsToRefresh.push(s.id);
           return { ...s, colorId: hex };
         }
         return { ...s, colorId: hex };
@@ -1204,13 +1340,13 @@ function WhiteboardCanvas() {
         isDirtyRef.current = true;
         needsRenderRef.current = true;
       }
-      if (modelIdsToRefresh.length) {
+      if (staticModelIdsToRefresh.length) {
         if (glbRecolorTimerRef.current) clearTimeout(glbRecolorTimerRef.current);
         glbRecolorTimerRef.current = setTimeout(() => {
           glbRecolorTimerRef.current = null;
           const glbIds = [];
           strokesRef.current = strokesRef.current.map((s) => {
-            if (!modelIdsToRefresh.includes(s.id) || s.type !== 'model3d') return s;
+            if (!staticModelIdsToRefresh.includes(s.id) || s.type !== 'model3d') return s;
             if (s.format === 'glb') {
               glbIds.push(s.id);
               return s;
@@ -1236,9 +1372,9 @@ function WhiteboardCanvas() {
   const handleCycleDockPosition = useCallback(() => { const n = DOCK_POSITIONS[(DOCK_POSITIONS.indexOf(stateRef.current.dockPosition) + 1) % DOCK_POSITIONS.length]; setHamburgerOpen(false); setColorWheelOpen(false); setDockPosition(n); showToast(`Dock: ${n.charAt(0).toUpperCase() + n.slice(1)}`); }, [showToast]);
   const handleCycleTheme = useCallback(() => { const n = THEME_ORDER[(THEME_ORDER.indexOf(stateRef.current.theme) + 1) % THEME_ORDER.length]; setTheme(n); showToast(`Theme: ${CANVAS_THEMES[n].label}`); }, [showToast]);
 
-  const handleUndo = useCallback(() => { if (!historyRef.current.past.length) return; historyRef.current.future.push(strokesRef.current); strokesRef.current = historyRef.current.past.pop(); strokesRef.current.forEach(ensureImageLoaded); selectedIdsRef.current.clear(); pivotRef.current = null; isDirtyRef.current = true; needsRenderRef.current = true; syncFlags(); }, [ensureImageLoaded, syncFlags]);
-  const handleRedo = useCallback(() => { if (!historyRef.current.future.length) return; historyRef.current.past.push(strokesRef.current); strokesRef.current = historyRef.current.future.pop(); strokesRef.current.forEach(ensureImageLoaded); selectedIdsRef.current.clear(); pivotRef.current = null; isDirtyRef.current = true; needsRenderRef.current = true; syncFlags(); }, [ensureImageLoaded, syncFlags]);
-  const handleClearCanvas = useCallback(() => { if (!strokesRef.current.length) return; selectedIdsRef.current.clear(); pivotRef.current = null; commitStrokes([]); showToast('Page Cleared'); }, [commitStrokes, showToast]);
+  const handleUndo = useCallback(() => { if (!historyRef.current.past.length) return; historyRef.current.future.push(strokesRef.current); strokesRef.current = historyRef.current.past.pop(); strokesRef.current.forEach(ensureImageLoaded); pruneBgModelsToCurrentPage(); selectedIdsRef.current.clear(); pivotRef.current = null; isDirtyRef.current = true; needsRenderRef.current = true; syncFlags(); }, [ensureImageLoaded, pruneBgModelsToCurrentPage, syncFlags]);
+  const handleRedo = useCallback(() => { if (!historyRef.current.future.length) return; historyRef.current.past.push(strokesRef.current); strokesRef.current = historyRef.current.future.pop(); strokesRef.current.forEach(ensureImageLoaded); pruneBgModelsToCurrentPage(); selectedIdsRef.current.clear(); pivotRef.current = null; isDirtyRef.current = true; needsRenderRef.current = true; syncFlags(); }, [ensureImageLoaded, pruneBgModelsToCurrentPage, syncFlags]);
+  const handleClearCanvas = useCallback(() => { if (!strokesRef.current.length) return; selectedIdsRef.current.clear(); pivotRef.current = null; pruneBackgroundModels(new Set()); commitStrokes([]); showToast('Page Cleared'); }, [commitStrokes, showToast]);
 
   const zoomAtPoint = useCallback((f, sx, sy) => { const cam = cameraRef.current, nz = Math.max(0.1, Math.min(8, cam.zoom * f)); cam.x = sx - ((sx - cam.x) / cam.zoom) * nz; cam.y = sy - ((sy - cam.y) / cam.zoom) * nz; cam.zoom = nz; needsRenderRef.current = true; syncFlags(); }, [syncFlags]);
   const handleZoomIn = useCallback(() => zoomAtPoint(1.2, window.innerWidth * 0.5, window.innerHeight * 0.5), [zoomAtPoint]);
@@ -1250,7 +1386,12 @@ function WhiteboardCanvas() {
     const zoom = Math.max(0.1, Math.min(4, Math.min(Math.max(100, window.innerWidth - pad * 2) / bw, Math.max(100, window.innerHeight - pad * 2) / bh)));
     cameraRef.current = { zoom, x: window.innerWidth * 0.5 - (b.minX + b.maxX) * 0.5 * zoom, y: window.innerHeight * 0.5 - (b.minY + b.maxY) * 0.5 * zoom }; needsRenderRef.current = true; syncFlags();
   }, [showToast, syncFlags]);
-  const handleDeleteSelected = useCallback(() => { if (!selectedIdsRef.current.size) return; const next = strokesRef.current.filter((s) => !selectedIdsRef.current.has(s.id)); selectedIdsRef.current.clear(); pivotRef.current = null; commitStrokes(next); }, [commitStrokes]);
+  const handleDeleteSelected = useCallback(() => {
+    if (!selectedIdsRef.current.size) return;
+    for (const id of selectedIdsRef.current) disposeBackgroundModel(id);
+    const next = strokesRef.current.filter((s) => !selectedIdsRef.current.has(s.id));
+    selectedIdsRef.current.clear(); pivotRef.current = null; commitStrokes(next);
+  }, [commitStrokes]);
 
   const addImageToCanvas = useCallback((dataUrl, nw, nh, offIdx = 0) => {
     const cam = cameraRef.current, sc = Math.min(1, (Math.min(window.innerWidth, window.innerHeight) * 0.65) / Math.max(nw, nh, 1)), w = (nw * sc) / cam.zoom, h = (nh * sc) / cam.zoom, c = screenToWorld(window.innerWidth * 0.5, window.innerHeight * 0.5);
@@ -1280,7 +1421,7 @@ function WhiteboardCanvas() {
       const rawColId = stateRef.current.toolColors.draw || 'ink';
       const colId = rawColId === 'ink' ? 'yellow' : rawColId;
       const colorHex = getAdaptiveColor(colId, stateRef.current.theme);
-      const orbitState = { theta: 0.65, phi: 1.15, distance: 3.4, wireframe: false };
+      const orbitState = { theta: 0.65, phi: 1.15, distance: 3.4, wireframe: false, spinning: false };
       const snapshotUrl = renderObjToSnapshot(objText, colorHex, orbitState, 512, 512);
       const cam = cameraRef.current;
       const size = (Math.min(window.innerWidth, window.innerHeight) * 0.45) / cam.zoom;
@@ -1327,7 +1468,7 @@ function WhiteboardCanvas() {
       const rawColId = stateRef.current.toolColors.draw || 'ink';
       const colId = rawColId === 'ink' ? 'yellow' : rawColId;
       const colorHex = getAdaptiveColor(colId, stateRef.current.theme);
-      const orbitState = { theta: 0.65, phi: 1.15, distance: 3.4, wireframe: false };
+      const orbitState = { theta: 0.65, phi: 1.15, distance: 3.4, wireframe: false, spinning: false };
       const { dataUrl, hasAnimations, duration } = await renderModelToSnapshot(
         { format: 'glb', glbBuffer: buffer },
         colorHex,
@@ -1347,7 +1488,7 @@ function WhiteboardCanvas() {
         glbBase64,
         colorId: colId,
         orbitState,
-        animState: { hasAnimations, duration, time: 0 },
+        animState: { hasAnimations, duration, time: 0, playing: false },
         src: dataUrl,
         x: center.x - size * 0.5,
         y: center.y - size * 0.5,
@@ -1386,10 +1527,11 @@ function WhiteboardCanvas() {
   }, [importGlbFile, importImageFile, importObjFile, importPdfFile]);
 
   const buildBoardJson = useCallback(() => {
+    captureLiveModelsOnCurrentPage();
     syncActivePageFromRefs();
     const serializedPages = pagesRef.current.map(({ id, title, strokes, camera, sectionId }) => ({ id, title, strokes, camera, sectionId: sectionId || null }));
     return JSON.stringify({ version: 4, app: 'SrkNotes V3', savedAt: new Date().toISOString(), theme: stateRef.current.theme, gridMode: stateRef.current.gridMode, dockPosition: stateRef.current.dockPosition, activePageIndex: activePageIdxRef.current, sections: sectionsRef.current, pages: serializedPages, camera: cameraRef.current, strokes: strokesRef.current }, null, 2);
-  }, [syncActivePageFromRefs]);
+  }, [captureLiveModelsOnCurrentPage, syncActivePageFromRefs]);
 
   const handleSaveBoard = useCallback(async () => {
     const json = buildBoardJson(), tauri = getTauriApi();
@@ -1449,6 +1591,7 @@ function WhiteboardCanvas() {
   }, [loadParsedBoard, showToast]);
 
   const getOrderedExportPages = useCallback(() => {
+    captureLiveModelsOnCurrentPage();
     syncActivePageFromRefs();
     const allPages = pagesRef.current, secs = sectionsRef.current, ordered = [];
     const nonEmptySecs = secs.filter((sec) => allPages.some((p) => p.sectionId === sec.id));
@@ -1463,7 +1606,7 @@ function WhiteboardCanvas() {
     });
     const total = ordered.length;
     return ordered.map((entry, idx) => ({ ...entry, globalPageNum: idx + 1, totalPages: total }));
-  }, [syncActivePageFromRefs]);
+  }, [captureLiveModelsOnCurrentPage, syncActivePageFromRefs]);
 
   const renderExportPageCanvas = useCallback((entry, scaleOverride = null) => {
     const items = entry.page.strokes || [], bounds = getCombinedBounds(items), pad = 52;
@@ -1571,24 +1714,45 @@ function WhiteboardCanvas() {
     const canvas = canvasRef.current; if (!canvas) return;
     const ctx = canvas.getContext('2d', { alpha: false });
     const resize = () => { const dpr = window.devicePixelRatio || 1; canvas.width = Math.round(window.innerWidth * dpr); canvas.height = Math.round(window.innerHeight * dpr); canvas.style.width = `${window.innerWidth}px`; canvas.style.height = `${window.innerHeight}px`; needsRenderRef.current = true; };
-    resize(); window.addEventListener('resize', resize); window.addEventListener('orientationchange', resize); window.visualViewport?.addEventListener('resize', resize);
+    const onVisChange = () => { if (!document.hidden) needsRenderRef.current = true; };
+    resize(); window.addEventListener('resize', resize); window.addEventListener('orientationchange', resize); window.visualViewport?.addEventListener('resize', resize); document.addEventListener('visibilitychange', onVisChange);
 
     let rafId = null;
+    let lastLive3DFrame = 0;
+    const onBgModelReady = () => { needsRenderRef.current = true; };
+
     const renderFrame = () => {
       rafId = requestAnimationFrame(renderFrame);
-      const now = performance.now(), hasE = eraserTrailRef.current.length > 0, hasL = laserStrokesRef.current.length > 0 || activeLaserRef.current !== null, hasLH = laserHoverTrailRef.current.length > 0;
-      if (!needsRenderRef.current && !hasE && !hasL && !hasLH) return;
-      needsRenderRef.current = false;
+      const now = performance.now();
+      const width = window.innerWidth, height = window.innerHeight, cam = cameraRef.current;
+      const vb = { minX: -cam.x / cam.zoom - 40, minY: -cam.y / cam.zoom - 40, maxX: (width - cam.x) / cam.zoom + 40, maxY: (height - cam.y) / cam.zoom + 40 };
 
-      const dpr = window.devicePixelRatio || 1, width = window.innerWidth, height = window.innerHeight, cam = cameraRef.current, curTheme = stateRef.current.theme, tObj = CANVAS_THEMES[curTheme] || CANVAS_THEMES['dark-1'];
+      const hasE = eraserTrailRef.current.length > 0, hasL = laserStrokesRef.current.length > 0 || activeLaserRef.current !== null, hasLH = laserHoverTrailRef.current.length > 0;
+      const docVisible = typeof document === 'undefined' || !document.hidden;
+      const hasVisibleLive3D =
+        docVisible &&
+        strokesRef.current.some(
+          (s) =>
+            isModelLivePlaying(s) &&
+            s.id !== stateRef.current.editingModelId &&
+            boxesIntersect(s.bounds || computeBounds(s), vb)
+        );
+      const dueForLive3D = hasVisibleLive3D && now - lastLive3DFrame >= 32; // Smooth ~30 FPS background playback
+
+      if (!needsRenderRef.current && !hasE && !hasL && !hasLH && !dueForLive3D) return;
+      needsRenderRef.current = false;
+      if (hasVisibleLive3D) lastLive3DFrame = now;
+
+      const dpr = window.devicePixelRatio || 1, curTheme = stateRef.current.theme, tObj = CANVAS_THEMES[curTheme] || CANVAS_THEMES['dark-1'];
       ctx.save(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.fillStyle = tObj.bg; ctx.fillRect(0, 0, width, height);
       drawGrid(ctx, cam, width, height, stateRef.current.gridMode, tObj);
 
-      const vb = { minX: -cam.x / cam.zoom - 40, minY: -cam.y / cam.zoom - 40, maxX: (width - cam.x) / cam.zoom + 40, maxY: (height - cam.y) / cam.zoom + 40 };
       ctx.save(); ctx.translate(cam.x, cam.y); ctx.scale(cam.zoom, cam.zoom);
 
       const strokes = strokesRef.current, active = activeStrokeRef.current, selSet = selectedIdsRef.current;
-      for (const s of strokes) if ((s.type === 'image' || s.type === 'model3d') && !(s.type === 'model3d' && s.id === stateRef.current.editingModelId) && boxesIntersect(s.bounds || computeBounds(s), vb)) drawStroke(ctx, s, curTheme, imageCacheRef.current);
+      const liveCtx = docVisible ? { now, zoom: cam.zoom, onReady: onBgModelReady } : null;
+
+      for (const s of strokes) if ((s.type === 'image' || s.type === 'model3d') && !(s.type === 'model3d' && s.id === stateRef.current.editingModelId) && boxesIntersect(s.bounds || computeBounds(s), vb)) drawStroke(ctx, s, curTheme, imageCacheRef.current, liveCtx);
       for (const s of strokes) if (s.type === 'highlighter' && boxesIntersect(s.bounds || computeBounds(s), vb)) drawStroke(ctx, s, curTheme, imageCacheRef.current);
       if (active && active.type === 'highlighter') drawStroke(ctx, active, curTheme, imageCacheRef.current);
       for (const s of strokes) if (s.type !== 'highlighter' && s.type !== 'image' && s.type !== 'model3d' && !(s.type === 'text' && s.id === stateRef.current.editingTextId) && boxesIntersect(s.bounds || computeBounds(s), vb)) drawStroke(ctx, s, curTheme, imageCacheRef.current);
@@ -1671,7 +1835,7 @@ function WhiteboardCanvas() {
       ctx.restore();
     };
     rafId = requestAnimationFrame(renderFrame);
-    return () => { if (rafId) cancelAnimationFrame(rafId); window.removeEventListener('resize', resize); window.removeEventListener('orientationchange', resize); window.visualViewport?.removeEventListener('resize', resize); };
+    return () => { if (rafId) cancelAnimationFrame(rafId); window.removeEventListener('resize', resize); window.removeEventListener('orientationchange', resize); window.visualViewport?.removeEventListener('resize', resize); document.removeEventListener('visibilitychange', onVisChange); };
   }, []);
 
   const clearHoldTimer = useCallback(() => { if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; } }, []);
@@ -1752,9 +1916,7 @@ function WhiteboardCanvas() {
           lastModelClickRef.current = { id: hitItem.id, time: now };
           if (isDbl) {
             e.preventDefault(); try { canvas.releasePointerCapture(e.pointerId); } catch {}
-            selectedIdsRef.current.clear(); pivotRef.current = null;
-            setSelectedModelId(null); setModelAutoSpin(false); setModelAutoPlayAnim(false);
-            setEditingModel(hitItem); return;
+            openModelEditor(hitItem); return;
           }
         }
         if (hitItem.type === 'text' && e.detail >= 2) {
@@ -1777,7 +1939,13 @@ function WhiteboardCanvas() {
 
     if (curTool === 'eraser') {
       erasedThisDragRef.current = false; preEraseSnapshotRef.current = strokesRef.current; eraserTrailRef.current.push({ x: e.clientX, y: e.clientY, t: performance.now() });
-      const rem = strokesRef.current.filter((s) => !isPointNearStroke(wp.x, wp.y, s, 12 / cam.zoom));
+      const rem = strokesRef.current.filter((s) => {
+        if (isPointNearStroke(wp.x, wp.y, s, 12 / cam.zoom)) {
+          if (s.type === 'model3d') disposeBackgroundModel(s.id);
+          return false;
+        }
+        return true;
+      });
       if (rem.length !== strokesRef.current.length) { erasedThisDragRef.current = true; strokesRef.current = rem; selectedIdsRef.current.clear(); setSelectedModelId(null); pivotRef.current = null; needsRenderRef.current = true; }
       return;
     }
@@ -1797,7 +1965,7 @@ function WhiteboardCanvas() {
       activeStrokeRef.current = { id: makeId(), type: curTool, colorId: curTool === 'highlighter' ? stateRef.current.toolColors.highlighter : curTool === 'pencil' ? stateRef.current.toolColors.pencil : stateRef.current.toolColors.draw, size: stateRef.current.strokeSize, dash: curTool === 'draw' ? stateRef.current.dashStyle : 'solid', fill: curTool === 'draw' ? stateRef.current.fillMode : 'none', closed: false, snapped: false, points: [{ x: wp.x, y: wp.y, p: e.pointerType === 'pen' && e.pressure > 0 ? e.pressure : 0.56 }] };
       if (curTool === 'draw' || curTool === 'pencil') scheduleHoldRecognition(wp); needsRenderRef.current = true;
     }
-  }, [clearHamburgerTimers, clearHoldTimer, closePieMenuClockwise, commitEditingText, openPieMenuAt, scheduleHoldRecognition, screenToWorld, syncSelectedModelUI]);
+  }, [clearHamburgerTimers, clearHoldTimer, closePieMenuClockwise, commitEditingText, openModelEditor, openPieMenuAt, scheduleHoldRecognition, screenToWorld, syncSelectedModelUI]);
 
   const handlePointerMove = useCallback((e) => {
     if (e.pointerType === 'pen') {
@@ -1862,7 +2030,18 @@ function WhiteboardCanvas() {
 
     if (stateRef.current.tool === 'eraser' && preEraseSnapshotRef.current !== null) {
       const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e], th = 12 / cameraRef.current.zoom, now = performance.now();
-      for (const ev of evs) { eraserTrailRef.current.push({ x: ev.clientX, y: ev.clientY, t: now }); const p = screenToWorld(ev.clientX, ev.clientY), rem = strokesRef.current.filter((s) => !isPointNearStroke(p.x, p.y, s, th)); if (rem.length !== strokesRef.current.length) { erasedThisDragRef.current = true; strokesRef.current = rem; selectedIdsRef.current.clear(); setSelectedModelId(null); pivotRef.current = null; } }
+      for (const ev of evs) {
+        eraserTrailRef.current.push({ x: ev.clientX, y: ev.clientY, t: now });
+        const p = screenToWorld(ev.clientX, ev.clientY);
+        const rem = strokesRef.current.filter((s) => {
+          if (isPointNearStroke(p.x, p.y, s, th)) {
+            if (s.type === 'model3d') disposeBackgroundModel(s.id);
+            return false;
+          }
+          return true;
+        });
+        if (rem.length !== strokesRef.current.length) { erasedThisDragRef.current = true; strokesRef.current = rem; selectedIdsRef.current.clear(); setSelectedModelId(null); pivotRef.current = null; }
+      }
       needsRenderRef.current = true; return;
     }
 
@@ -1948,20 +2127,46 @@ function WhiteboardCanvas() {
       if (showStartModalRef.current) { if (e.key === 'Escape') { e.preventDefault(); handleCreateNewBoard(); } return; }
       if (showNewBoardPromptRef.current) { if (e.key === 'Escape') { e.preventDefault(); setShowNewBoardPrompt(false); } return; }
 
-      // While live 3D viewer is open, allow 1-5 live color keys and block other canvas shortcuts
+      const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
+
+      // While live 3D viewer is open: allow 1-5 live color keys, Alt pie menu, or tool keys (auto-exits outline cleanly while keeping playback!)
       if (editingModelRef.current) {
-        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+        if (e.key === 'Alt' && !e.repeat && !e.ctrlKey && !e.metaKey) {
+          e.preventDefault();
+          clearHamburgerTimers(); setHamburgerOpen(false); clearHoldTimer();
+          openPieMenuAt(lastPointerPosRef.current.x, lastPointerPosRef.current.y, 'alt');
+          return;
+        }
+        if ((e.key === 'Tab' || e.code === 'Backquote' || e.key === '`') && !mod && !e.altKey) {
+          e.preventDefault();
+          selectToolCleanly(stateRef.current.tool === 'draw' ? 'laser' : 'draw');
+          return;
+        }
+        if (!mod && !e.shiftKey && !e.altKey) {
           const dm = e.code.match(/^(?:Digit|Numpad)([1-5])$/);
           if (dm) {
             const i = Number(dm[1]) - 1;
             if (i === 4) handleSelectColor(stateRef.current.customColorHex);
             else if (ADAPTIVE_PALETTE[i]) handleSelectColor(ADAPTIVE_PALETTE[i].id);
+            return;
           }
+          if (key === 'd') selectToolCleanly('draw');
+          else if (key === 'p') selectToolCleanly('pencil');
+          else if (key === 'm') selectToolCleanly('highlighter');
+          else if (key === 'e') selectToolCleanly('eraser');
+          else if (key === 'l') { laserHoverTrailRef.current = []; selectToolCleanly('laser'); }
+          else if (key === 't') selectToolCleanly('text');
+          else if (key === 'v') selectToolCleanly('select');
+          else if (key === 'h') selectToolCleanly('hand');
+          else if (key === 'i') { selectToolCleanly('insert-space'); showToast('Insert Space'); }
+          else if (key === 'a') activateShapeTool('arrow', { oneShot: false, toastLabel: 'Arrow Line' });
+          else if (key === 'r') activateShapeTool('rect', { oneShot: true, toastLabel: 'Rectangle (1x)' });
+          else if (key === 'c') activateShapeTool('circle', { oneShot: true, toastLabel: 'Circle (1x)' });
+          else if (key === 'q') activateShapeTool('coord-grid', { oneShot: true, toastLabel: 'Coordinate Grid' });
         }
         return;
       }
 
-      const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
       if (e.altKey && key === 'g') { e.preventDefault(); closePieMenuClockwise(); handleUngroupSelected(); return; }
 
       if (e.key === 'Alt') {
@@ -2084,7 +2289,7 @@ function WhiteboardCanvas() {
     const onBlur = () => { spacePanLastPosRef.current = null; setIsSpacePressed(false); clearPieTimers(); setPieMenu(null); restoreFromCtrlEraser(); };
     window.addEventListener('keydown', onKeyDown); window.addEventListener('keyup', onKeyUp); window.addEventListener('blur', onBlur);
     return () => { window.removeEventListener('keydown', onKeyDown); window.removeEventListener('keyup', onKeyUp); window.removeEventListener('blur', onBlur); };
-  }, [activateShapeTool, bumpModelOverlay, clearHamburgerTimers, clearHoldTimer, clearPieTimers, closePieMenuClockwise, commitStrokes, ensureImageLoaded, handleAddBlankPage, handleCreateNewBoard, handleCycleDash, handleCycleFill, handleDeleteSelected, handleGroupSelected, handleNextPage, handleOpenBoardClick, handlePrevPage, handleRedo, handleRequestNewBoard, handleSaveBoard, handleSelectColor, handleUndo, handleUngroupSelected, handleZoomFit, handleZoomFitSelected, handleZoomIn, handleZoomOut, handleZoomReset, openPieMenuAt, showToast, syncActivePageFromRefs, syncFlags, syncPagesUI, syncSelectedModelUI]);
+  }, [activateShapeTool, bumpModelOverlay, clearHamburgerTimers, clearHoldTimer, clearPieTimers, closePieMenuClockwise, commitStrokes, ensureImageLoaded, handleAddBlankPage, handleCreateNewBoard, handleCycleDash, handleCycleFill, handleDeleteSelected, handleGroupSelected, handleNextPage, handleOpenBoardClick, handlePrevPage, handleRedo, handleRequestNewBoard, handleSaveBoard, handleSelectColor, handleUndo, handleUngroupSelected, handleZoomFit, handleZoomFitSelected, handleZoomIn, handleZoomOut, handleZoomReset, openPieMenuAt, selectToolCleanly, showToast, syncActivePageFromRefs, syncFlags, syncPagesUI, syncSelectedModelUI]);
 
   const getCursorClass = () => isHidingTransformUI ? 'cursor-none' : isSpacePressed ? 'cursor-grabbing' : tool === 'hand' ? 'cursor-grab active:cursor-grabbing' : tool === 'select' ? 'cursor-default' : tool === 'insert-space' ? 'cursor-ns-resize' : tool === 'eraser' ? 'cursor-cell' : tool === 'text' ? 'cursor-text' : 'cursor-crosshair';
 
@@ -2189,6 +2394,8 @@ function WhiteboardCanvas() {
         const m = strokesRef.current.find((s) => s.id === selectedModelId && s.type === 'model3d');
         if (!m) return null;
         const hasAnim = Boolean(m.animState?.hasAnimations);
+        const isAnimPlaying = Boolean(hasAnim && m.animState?.playing);
+        const isSpinning = Boolean(m.orbitState?.spinning);
         const cam = cameraRef.current;
         const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
         const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
@@ -2207,25 +2414,31 @@ function WhiteboardCanvas() {
             {hasAnim && (
               <button
                 type="button"
-                onClick={() => { selectedIdsRef.current.clear(); setSelectedModelId(null); setModelAutoSpin(false); setModelAutoPlayAnim(true); setEditingModel(m); }}
+                onClick={() => {
+                  if (isAnimPlaying) stopModelBackgroundField(m.id, 'anim');
+                  else openModelEditor(m, { playOverride: true });
+                }}
                 className={`${btnCls} border-emerald-400/70 text-emerald-400`}
               >
-                ▶ Play Anim
+                {isAnimPlaying ? '⏸ Stop Anim' : '▶ Play Anim'}
               </button>
             )}
             <button
               type="button"
-              onClick={() => { selectedIdsRef.current.clear(); setSelectedModelId(null); setModelAutoSpin(false); setModelAutoPlayAnim(false); setEditingModel(m); }}
+              onClick={() => openModelEditor(m)}
               className={btnCls}
             >
               ⟳ Orbit 3D
             </button>
             <button
               type="button"
-              onClick={() => { selectedIdsRef.current.clear(); setSelectedModelId(null); setModelAutoSpin(true); setModelAutoPlayAnim(false); setEditingModel(m); }}
+              onClick={() => {
+                if (isSpinning) stopModelBackgroundField(m.id, 'spin');
+                else openModelEditor(m, { spinOverride: true });
+              }}
               className={`${btnCls} border-amber-400/70 text-amber-400`}
             >
-              ▶ Spin 360°
+              {isSpinning ? '⏹ Stop Spin' : '▶ Spin 360°'}
             </button>
           </div>
         );
@@ -2244,6 +2457,7 @@ function WhiteboardCanvas() {
           isDark={isDark}
           autoSpin={modelAutoSpin}
           initialAutoPlayAnim={modelAutoPlayAnim}
+          commitRef={modelViewerCommitRef}
           onToggleSpin={() => setModelAutoSpin((p) => !p)}
           onCommit={(id, newSnapshot, newOrbit, newAnimState) => {
             const updated = strokesRef.current.map((s) => {
@@ -2258,12 +2472,22 @@ function WhiteboardCanvas() {
               ensureImageLoaded(next);
               return next;
             });
+            const staysLive =
+              Boolean(newOrbit?.spinning) ||
+              Boolean(newAnimState?.hasAnimations && newAnimState?.playing);
             commitStrokes(updated);
             setEditingModel(null);
             setModelAutoSpin(false);
             setModelAutoPlayAnim(false);
-            selectedIdsRef.current = new Set([id]);
-            setSelectedModelId(id);
+            if (staysLive) {
+              // Neat & clean: no blue outline or floating controls while playing in background
+              selectedIdsRef.current.clear();
+              setSelectedModelId(null);
+              pivotRef.current = null;
+            } else {
+              selectedIdsRef.current = new Set([id]);
+              setSelectedModelId(id);
+            }
             needsRenderRef.current = true;
           }}
         />
@@ -2274,14 +2498,14 @@ function WhiteboardCanvas() {
 
       {!focusMode && (
         <MacDock uiDropShadow={uiDropShadow} position={dockPosition}>
-          <MacDockItem id="tool-select" onClick={() => setTool('select')} active={tool === 'select'} label="Lasso Select" shortcut="V" isDark={isDark} iconColor={isDark ? '#38BDF8' : '#0284C7'}>{Icons.select}</MacDockItem>
-          <MacDockItem id="tool-hand" onClick={() => setTool('hand')} active={tool === 'hand'} label="Hand Pan" shortcut="H" isDark={isDark} iconColor={isDark ? '#A78BFA' : '#7C3AED'}>{Icons.hand}</MacDockItem>
-          <MacDockItem id="tool-draw" onClick={() => setTool('draw')} active={tool === 'draw'} label="Pen" shortcut="D" isDark={isDark} iconColor={activeDrawHex}>{Icons.draw}</MacDockItem>
-          <MacDockItem id="tool-pencil" onClick={() => setTool('pencil')} active={tool === 'pencil'} label="Pencil" shortcut="P" isDark={isDark} iconColor={activePencilHex}>{Icons.pencil}</MacDockItem>
-          <MacDockItem id="tool-highlighter" onClick={() => setTool('highlighter')} active={tool === 'highlighter'} label="Highlighter" shortcut="M" isDark={isDark} iconColor={activeHighlighterHex}>{Icons.highlighter}</MacDockItem>
-          <MacDockItem id="tool-eraser" onClick={() => setTool('eraser')} active={tool === 'eraser'} label="Swipe Eraser" shortcut="E" isDark={isDark} iconColor={isDark ? '#F472B6' : '#DB2777'}>{Icons.eraser}</MacDockItem>
-          <MacDockItem id="tool-laser" onClick={() => setTool('laser')} active={tool === 'laser'} label="Laser Pointer" shortcut="L" isDark={isDark} iconColor={activeLaserHex}>{Icons.laser}</MacDockItem>
-          <MacDockItem id="tool-text" onClick={() => setTool('text')} active={tool === 'text'} label="Text" shortcut="T" isDark={isDark} iconColor={isDark ? '#34D399' : '#059669'}>{Icons.text}</MacDockItem>
+          <MacDockItem id="tool-select" onClick={() => selectToolCleanly('select')} active={tool === 'select'} label="Lasso Select" shortcut="V" isDark={isDark} iconColor={isDark ? '#38BDF8' : '#0284C7'}>{Icons.select}</MacDockItem>
+          <MacDockItem id="tool-hand" onClick={() => selectToolCleanly('hand')} active={tool === 'hand'} label="Hand Pan" shortcut="H" isDark={isDark} iconColor={isDark ? '#A78BFA' : '#7C3AED'}>{Icons.hand}</MacDockItem>
+          <MacDockItem id="tool-draw" onClick={() => selectToolCleanly('draw')} active={tool === 'draw'} label="Pen" shortcut="D" isDark={isDark} iconColor={activeDrawHex}>{Icons.draw}</MacDockItem>
+          <MacDockItem id="tool-pencil" onClick={() => selectToolCleanly('pencil')} active={tool === 'pencil'} label="Pencil" shortcut="P" isDark={isDark} iconColor={activePencilHex}>{Icons.pencil}</MacDockItem>
+          <MacDockItem id="tool-highlighter" onClick={() => selectToolCleanly('highlighter')} active={tool === 'highlighter'} label="Highlighter" shortcut="M" isDark={isDark} iconColor={activeHighlighterHex}>{Icons.highlighter}</MacDockItem>
+          <MacDockItem id="tool-eraser" onClick={() => selectToolCleanly('eraser')} active={tool === 'eraser'} label="Swipe Eraser" shortcut="E" isDark={isDark} iconColor={isDark ? '#F472B6' : '#DB2777'}>{Icons.eraser}</MacDockItem>
+          <MacDockItem id="tool-laser" onClick={() => selectToolCleanly('laser')} active={tool === 'laser'} label="Laser Pointer" shortcut="L" isDark={isDark} iconColor={activeLaserHex}>{Icons.laser}</MacDockItem>
+          <MacDockItem id="tool-text" onClick={() => selectToolCleanly('text')} active={tool === 'text'} label="Text" shortcut="T" isDark={isDark} iconColor={isDark ? '#34D399' : '#059669'}>{Icons.text}</MacDockItem>
           <span className={dockDividerClass} style={{ backgroundColor: isDark ? '#FFFFFF' : '#0F172A' }} />
           {ADAPTIVE_PALETTE.map((sw) => {
             const hex = isDark ? sw.dark : sw.light, act = colorId === sw.id;
@@ -2333,7 +2557,7 @@ function WhiteboardCanvas() {
           <MacDockItem id="zoom-in" onClick={handleZoomIn} label="Zoom In" shortcut="+" isDark={isDark} iconColor={isDark ? '#2DD4BF' : '#0D9488'}>{Icons.zoomIn}</MacDockItem>
           <MacDockItem id="zoom-fit" onClick={handleZoomFit} label="Zoom to Fit" shortcut="Shift+1" isDark={isDark} iconColor={isDark ? '#2DD4BF' : '#0D9488'}>{Icons.zoomFit}</MacDockItem>
           <MacDockItem id="zoom-fit-selected" onClick={handleZoomFitSelected} label="Fit to Selected" shortcut="Shift+2" isDark={isDark} iconColor={isDark ? '#38BDF8' : '#0284C7'}>{Icons.zoomFitSelected}</MacDockItem>
-          <MacDockItem id="tool-insert-space" onClick={() => setTool('insert-space')} active={tool === 'insert-space'} label="Insert Space" shortcut="I" isDark={isDark} iconColor={isDark ? '#F59E0B' : '#D97706'}>{Icons.insertSpace}</MacDockItem>
+          <MacDockItem id="tool-insert-space" onClick={() => selectToolCleanly('insert-space')} active={tool === 'insert-space'} label="Insert Space" shortcut="I" isDark={isDark} iconColor={isDark ? '#F59E0B' : '#D97706'}>{Icons.insertSpace}</MacDockItem>
           <span className={dockDividerClass} style={{ backgroundColor: isDark ? '#FFFFFF' : '#0F172A' }} />
           <MacDockItem id="page-prev" onClick={handlePrevPage} disabled={activePageIdx <= 0} label="Previous Page" shortcut="← / [" isDark={isDark} iconColor={isDark ? '#E2E8F0' : '#1E293B'} baseWidth={20} baseHeight={24}>{Icons.pagePrev}</MacDockItem>
           <MacDockItem id="page-overview" onClick={() => { syncActivePageFromRefs(); syncPagesUI(); setPageOverviewOpen((p) => !p); }} active={pageOverviewOpen} label={`Pages (${activePageIdx + 1}/${pagesState.length})`} shortcut="O" isDark={isDark} iconColor={isDark ? '#38BDF8' : '#0284C7'} baseWidth={42} baseHeight={24}>
