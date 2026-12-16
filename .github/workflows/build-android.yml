@@ -27,23 +27,24 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Install dependencies + Capacitor Native File Picker
+      - name: Install dependencies + Capacitor Native File, Filesystem & Share
         run: |
           npm install
-          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capawesome/capacitor-file-picker@6
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @capacitor/share@6 @capawesome/capacitor-file-picker@6
           npm install --no-save sharp
 
-      - name: Bridge Native Android File Picker into Web App
+      - name: Bridge Native Android FilePicker, Save & Export into Web App
         run: |
           node << 'PATCH_EOF'
           const fs = require('fs');
 
-          // 1. Add native Android FilePicker bridge in src/main.jsx (only runs inside Android build)
           const mainPath = 'src/main.jsx';
           let mainCode = fs.readFileSync(mainPath, 'utf8');
           const androidBridge = `
           import { Capacitor } from '@capacitor/core';
           import { FilePicker } from '@capawesome/capacitor-file-picker';
+          import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
+          import { Share } from '@capacitor/share';
 
           function _b64ToBytes(b64) {
             const clean = b64.includes(',') ? b64.split(',')[1] : b64;
@@ -53,8 +54,26 @@ jobs:
             return bytes;
           }
 
+          function _bytesToB64(bytes) {
+            const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+            const chunkSize = 0x8000;
+            let binary = '';
+            for (let i = 0; i < arr.length; i += chunkSize) {
+              binary += String.fromCharCode.apply(null, arr.subarray(i, i + chunkSize));
+            }
+            return btoa(binary);
+          }
+
           if (Capacitor.isNativePlatform()) {
             const _androidTextCache = new Map();
+            let _shareNextWrite = false;
+
+            const _shareCachedFile = async (fileName) => {
+              try {
+                const { uri } = await Filesystem.getUri({ directory: Directory.Cache, path: fileName });
+                await Share.share({ title: fileName, url: uri });
+              } catch {}
+            };
 
             window.__TAURI__ = {
               dialog: {
@@ -68,6 +87,11 @@ jobs:
                   _androidTextCache.set(name, text);
                   return name;
                 },
+                save: async (opts) => {
+                  _shareNextWrite = true;
+                  const p = opts?.defaultPath || 'board.srknotes';
+                  return String(p).split(/[\\\\/]/).pop() || 'board.srknotes';
+                },
               },
               fs: {
                 readTextFile: async (name) => {
@@ -75,6 +99,48 @@ jobs:
                   return _androidTextCache.get(name);
                 },
                 exists: async (name) => _androidTextCache.has(name),
+                writeTextFile: async (name, text) => {
+                  const fileName = String(name || 'board.srknotes').split(/[\\\\/]/).pop();
+                  _androidTextCache.set(fileName, text);
+                  await Filesystem.writeFile({
+                    path: 'SrkNotes/' + fileName,
+                    data: text,
+                    directory: Directory.Documents,
+                    encoding: Encoding.UTF8,
+                    recursive: true,
+                  });
+                  if (_shareNextWrite) {
+                    _shareNextWrite = false;
+                    await Filesystem.writeFile({
+                      path: fileName,
+                      data: text,
+                      directory: Directory.Cache,
+                      encoding: Encoding.UTF8,
+                      recursive: true,
+                    });
+                    await _shareCachedFile(fileName);
+                  }
+                },
+                writeFile: async (name, data) => {
+                  const fileName = String(name || 'export.bin').split(/[\\\\/]/).pop();
+                  const b64 = _bytesToB64(data);
+                  await Filesystem.writeFile({
+                    path: 'SrkNotes/' + fileName,
+                    data: b64,
+                    directory: Directory.Documents,
+                    recursive: true,
+                  });
+                  if (_shareNextWrite) {
+                    _shareNextWrite = false;
+                    await Filesystem.writeFile({
+                      path: fileName,
+                      data: b64,
+                      directory: Directory.Cache,
+                      recursive: true,
+                    });
+                    await _shareCachedFile(fileName);
+                  }
+                },
               },
             };
 
@@ -88,6 +154,8 @@ jobs:
                 let mime = f.mimeType || '';
                 if (!mime) {
                   if (/\\.pdf$/i.test(name)) mime = 'application/pdf';
+                  else if (/\\.glb$/i.test(name)) mime = 'model/gltf-binary';
+                  else if (/\\.obj$/i.test(name)) mime = 'text/plain';
                   else if (/\\.png$/i.test(name)) mime = 'image/png';
                   else if (/\\.jpe?g$/i.test(name)) mime = 'image/jpeg';
                   else if (/\\.webp$/i.test(name)) mime = 'image/webp';
@@ -105,26 +173,18 @@ jobs:
           );
           fs.writeFileSync(mainPath, mainCode, 'utf8');
 
-          // 2. Wire the paperclip (Import Image / PDF) button to native Android FilePicker
           const wbPath = 'src/WhiteboardApp.jsx';
           let wbCode = fs.readFileSync(wbPath, 'utf8');
           wbCode = wbCode.replace(
             /mediaInputRef\.current\?\.click\(\);?/g,
             `if (window.__ANDROID_PICK_MEDIA__) {
-              window.__ANDROID_PICK_MEDIA__().then((files) => {
-                files.forEach((f) => {
-                  if (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')) importPdfFile(f);
-                  else if (f.name.toLowerCase().endsWith('.obj')) importObjFile(f);
-                  else if (f.type.startsWith('image/') || /\\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(f.name)) importImageFile(f);
-                });
-              }).catch(() => {});
+              window.__ANDROID_PICK_MEDIA__().then((files) => processIncomingFiles(files)).catch(() => {});
               return;
             }
             mediaInputRef.current?.click();`
           );
-
           fs.writeFileSync(wbPath, wbCode, 'utf8');
-          console.log('Successfully wired native Android FilePicker.');
+          console.log('Successfully wired native Android FilePicker, Save & Share.');
           PATCH_EOF
 
       - name: Build web app
@@ -175,7 +235,6 @@ jobs:
             const srcIcon = path.resolve('scripts/app-icon.png');
             const resDir = path.resolve('android/app/src/main/res');
 
-            // 1. Delete Capacitor's default cyan vector icon files so they never override our custom icon
             const toDelete = [
               path.join(resDir, 'drawable-v24/ic_launcher_foreground.xml'),
               path.join(resDir, 'drawable/ic_launcher_foreground.xml'),
@@ -184,7 +243,6 @@ jobs:
               if (fs.existsSync(f)) fs.unlinkSync(f);
             }
 
-            // 2. Generate crisp PNG launcher & adaptive foreground icons for every Android density
             const densities = [
               { dir: 'mipmap-mdpi', legacy: 48, fg: 108 },
               { dir: 'mipmap-hdpi', legacy: 72, fg: 162 },
@@ -197,7 +255,6 @@ jobs:
               const outDir = path.join(resDir, d.dir);
               fs.mkdirSync(outDir, { recursive: true });
 
-              // Legacy & round icons (filled with #161616 background)
               const legacyBuf = await sharp(srcIcon)
                 .resize(Math.round(d.legacy * 0.84), Math.round(d.legacy * 0.84), {
                   fit: 'contain',
@@ -217,7 +274,6 @@ jobs:
               fs.writeFileSync(path.join(outDir, 'ic_launcher.png'), legacyBuf);
               fs.writeFileSync(path.join(outDir, 'ic_launcher_round.png'), legacyBuf);
 
-              // Adaptive foreground icon (66% safe zone so circular/squircle masks never clip it)
               const inner = Math.round(d.fg * 0.64);
               const padTop = Math.floor((d.fg - inner) / 2);
               const padBottom = d.fg - inner - padTop;
@@ -240,7 +296,6 @@ jobs:
                 .toFile(path.join(outDir, 'ic_launcher_foreground.png'));
             }
 
-            // 3. Set dark #161616 adaptive icon background and point adaptive XML strictly to our PNGs
             const bgColorXml = `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#161616</color>\n</resources>\n`;
             fs.writeFileSync(path.join(resDir, 'values/ic_launcher_background.xml'), bgColorXml, 'utf8');
 
