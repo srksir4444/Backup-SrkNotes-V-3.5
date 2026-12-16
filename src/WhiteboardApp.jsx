@@ -2047,7 +2047,7 @@ function WhiteboardCanvas() {
 
   const handleOpenBoardClick = useCallback(async () => {
     const tauri = getTauriApi();
-    if (tauri?.dialog?.open && tauri?.fs?.readTextFile && !isAndroidDevice()) {
+    if (tauri?.dialog?.open && tauri?.fs?.readTextFile) {
       try {
         const sel = await tauri.dialog.open({ multiple: false, directory: false, filters: [{ name: 'SrkNotes V3 File', extensions: ['srknotes', 'json'] }] });
         if (!sel || Array.isArray(sel)) return;
@@ -2156,7 +2156,7 @@ function WhiteboardCanvas() {
       y += dh;
     });
     const url = master.toDataURL('image/png'), bytes = dataUrlToUint8Array(url), fileName = `SrkNotes-${Date.now()}.png`, tauri = getTauriApi();
-    if (tauri?.dialog?.save && tauri?.fs?.writeFile && !isAndroidDevice()) {
+    if (tauri?.dialog?.save && tauri?.fs?.writeFile) {
       try { const tp = await tauri.dialog.save({ defaultPath: fileName, filters: [{ name: 'PNG Image', extensions: ['png'] }] }); if (!tp) return; await tauri.fs.writeFile(tp, bytes); showToast(`Exported ${ordered.length}-page PNG`); } catch { showToast('PNG export failed'); }
       return;
     }
@@ -2168,7 +2168,7 @@ function WhiteboardCanvas() {
     const ordered = getOrderedExportPages();
     const pageImages = ordered.map((e) => { const c = renderExportPageCanvas(e); return { jpegUrl: c.toDataURL('image/jpeg', 0.92), width: c.width, height: c.height }; });
     const pdfBytes = buildMultiPagePdfBytes(pageImages), fileName = `SrkNotes-${Date.now()}.pdf`, tauri = getTauriApi();
-    if (tauri?.dialog?.save && tauri?.fs?.writeFile && !isAndroidDevice()) {
+    if (tauri?.dialog?.save && tauri?.fs?.writeFile) {
       try { const tp = await tauri.dialog.save({ defaultPath: fileName, filters: [{ name: 'PDF Document', extensions: ['pdf'] }] }); if (!tp) return; await tauri.fs.writeFile(tp, pdfBytes); showToast(`Exported ${pageImages.length}-page PDF`); } catch { showToast('PDF export failed'); }
       return;
     }
