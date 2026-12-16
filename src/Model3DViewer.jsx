@@ -28,7 +28,6 @@ export function base64ToArrayBuffer(base64) {
 }
 
 function addStudioLights(scene) {
-  // Multi-point studio lighting so 3D geometry always has crisp depth & shading
   const ambient = new THREE.AmbientLight(0xffffff, 0.32);
   scene.add(ambient);
 
@@ -51,7 +50,6 @@ function applySharedMaterial(root, material) {
       if (child.geometry && !child.geometry.attributes.normal) {
         child.geometry.computeVertexNormals();
       }
-      // Dispose any embedded GLB materials/textures so GPU memory stays clean
       const oldMats = Array.isArray(child.material)
         ? child.material
         : child.material
@@ -168,7 +166,6 @@ function createSceneWithGlb(glbBuffer, colorHex, wireframe = false, initialTime 
             action.setLoop(THREE.LoopRepeat, Infinity);
             action.play();
           }
-          // Evaluate frame 0 before measuring bounds so animated rest poses frame cleanly
           mixer.setTime(0);
         }
 
@@ -223,7 +220,6 @@ function positionCamera(camera, orbit) {
   camera.lookAt(0, 0, 0);
 }
 
-// Reuse a single offscreen WebGLRenderer so laptops & Android WebViews never hit WebGL context limits
 let _snapshotRenderer = null;
 function getSnapshotRenderer(width, height) {
   if (!_snapshotRenderer) {
@@ -239,7 +235,6 @@ function getSnapshotRenderer(width, height) {
   return _snapshotRenderer;
 }
 
-// Synchronous OBJ snapshot helper (preserved for full backward compatibility)
 export function renderObjToSnapshot(
   objText,
   colorHex = '#ffc034',
@@ -264,7 +259,6 @@ export function renderObjToSnapshot(
   return dataUrl;
 }
 
-// Unified async snapshot helper for both OBJ and GLB (supports exact animation timestamp)
 export async function renderModelToSnapshot(
   modelSource,
   colorHex = '#ffc034',
@@ -311,9 +305,6 @@ export async function renderModelToSnapshot(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Shared Offscreen Background 3D Player Cache (renders cleanly into 2D canvas)
-// ---------------------------------------------------------------------------
 const _bgPlayers = new Map();
 
 function getModelSourceKey(item) {
@@ -519,7 +510,6 @@ export function renderBackgroundModelFrame(
 
   const built = entry.built;
 
-  // Smooth dt with automatic freeze when returning from out-of-view / page switch / hidden tab
   let dt = 0;
   if (entry.lastAdvanceNow > 0) {
     const gap = now - entry.lastAdvanceNow;
@@ -529,7 +519,6 @@ export function renderBackgroundModelFrame(
   }
   entry.lastAdvanceNow = now;
 
-  // Sync non-animated orbit fields (phi, distance, wireframe) from item
   entry.orbit.phi = item.orbitState?.phi ?? entry.orbit.phi;
   entry.orbit.distance = item.orbitState?.distance ?? entry.orbit.distance;
   entry.orbit.wireframe = Boolean(item.orbitState?.wireframe);
@@ -569,9 +558,6 @@ export function renderBackgroundModelFrame(
   return renderer.domElement;
 }
 
-// ---------------------------------------------------------------------------
-// Interactive 3D Orbit / Scrubbing Viewer Overlay
-// ---------------------------------------------------------------------------
 export default function Model3DViewer({
   item,
   screenRect,
@@ -593,7 +579,6 @@ export default function Model3DViewer({
   const [wireframe, setWireframe] = useState(Boolean(item.orbitState?.wireframe));
   const [isLoading, setIsLoading] = useState(item.format === 'glb');
 
-  // Keyframe animation state (for GLB files with animations)
   const [hasAnim, setHasAnim] = useState(Boolean(item.animState?.hasAnimations));
   const [animDuration, setAnimDuration] = useState(item.animState?.duration || 0);
   const [animPlaying, setAnimPlaying] = useState(Boolean(initialAutoPlayAnim));
@@ -786,7 +771,6 @@ export default function Model3DViewer({
     };
   }, [item.id, item.format, item.objText, item.glbBase64, screenRect.w, screenRect.h]);
 
-  // Live color updates while orbiting, spinning, or playing animation
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng) return;
@@ -794,7 +778,6 @@ export default function Model3DViewer({
     eng.renderNow();
   }, [colorHex]);
 
-  // Live wireframe toggle
   useEffect(() => {
     orbitRef.current.wireframe = wireframe;
     const eng = engineRef.current;
@@ -845,7 +828,6 @@ export default function Model3DViewer({
   };
   finishCommitRef.current = finishAndCommit;
 
-  // Expose commit trigger so switching tools / opening pie menu seamlessly hands off to background playback
   useEffect(() => {
     if (commitRef) commitRef.current = () => finishCommitRef.current?.();
     return () => {
@@ -853,7 +835,6 @@ export default function Model3DViewer({
     };
   }, [commitRef]);
 
-  // Escape commits latest orbit/frame AND preserves whatever spin/anim was left ON
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === 'Escape') {
@@ -908,8 +889,8 @@ export default function Model3DViewer({
     }
 
     if (pointersRef.current.size === 1) {
-      const dx = e.clientX - lastPtrRef.current.x;
-      const dy = e.clientY - lastPtrRef.current.y;
+      const dx = (e.clientX - lastPtrRef.current.x) * (item.flipX ? -1 : 1);
+      const dy = (e.clientY - lastPtrRef.current.y) * (item.flipY ? -1 : 1);
       lastPtrRef.current = { x: e.clientX, y: e.clientY };
       orbitRef.current.theta -= dx * 0.012;
       orbitRef.current.phi = Math.max(
@@ -962,7 +943,6 @@ export default function Model3DViewer({
 
   return (
     <>
-      {/* Transparent click-outside catcher (sits below the dock z-30 so dock tools & colors still work!) */}
       <div
         className="fixed inset-0 z-20"
         onPointerDown={(e) => {
@@ -971,7 +951,6 @@ export default function Model3DViewer({
         }}
       />
 
-      {/* Live 3D Orbit Canvas (z-[25] sits above z-20 backdrop and below z-30 dock) */}
       <div
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -987,7 +966,16 @@ export default function Model3DViewer({
         }}
         className="fixed z-[25] rounded-lg border-2 border-sky-400/80 cursor-grab active:cursor-grabbing touch-none"
       >
-        <div ref={mountRef} className="w-full h-full pointer-events-none" />
+        <div
+          ref={mountRef}
+          className="w-full h-full pointer-events-none"
+          style={{
+            transform:
+              item.flipX || item.flipY
+                ? `scale(${item.flipX ? -1 : 1}, ${item.flipY ? -1 : 1})`
+                : undefined,
+          }}
+        />
         {isLoading && (
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
             <span
@@ -1003,7 +991,6 @@ export default function Model3DViewer({
         )}
       </div>
 
-      {/* Side Control Strip */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
         style={{
@@ -1056,7 +1043,6 @@ export default function Model3DViewer({
         </button>
       </div>
 
-      {/* Compact Timeline Scrubber (only shown for animated GLB models) */}
       {hasAnim && animDuration > 0 && (
         <div
           onPointerDown={(e) => e.stopPropagation()}
